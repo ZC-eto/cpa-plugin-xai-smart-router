@@ -1,0 +1,22 @@
+# Build / release artifacts
+bin/
+dist/
+*.so
+*.dll
+*.dylib
+*.h
+*.zip
+checksums.txt
+
+# Go
+vendor/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Scratch scripts
+_*.sh

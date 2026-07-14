@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "xai-smart-router",
+      "name": "xAI Smart Router",
+      "description": "Grok/xAI 调度插件：会话 sticky + 跨会话 spread + 分级 soft-ban（quota/RPS/死号），缓解 fill-first 挤号与 429 风暴",
+      "author": "ZC-eto",
+      "version": "0.1.0",
+      "repository": "https://github.com/ZC-eto/cpa-plugin-xai-smart-router",
+      "homepage": "https://github.com/ZC-eto/cpa-plugin-xai-smart-router",
+      "license": "MIT",
+      "tags": ["Scheduler", "Grok", "xAI", "Routing"]
+    }
+  ]
+}

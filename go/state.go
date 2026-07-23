@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -34,6 +35,11 @@ type routerState struct {
 	persistLoaded bool
 	// lastPersistAt throttles disk writes under high QPS.
 	lastPersistAt time.Time
+	// persistTimer guarantees the final dirty state is flushed after the
+	// throttle window instead of being silently dropped.
+	persistTimer *time.Timer
+	persistDirty bool
+	persistPath  string
 }
 
 type persistedState struct {
@@ -131,22 +137,56 @@ func (s *routerState) saveToDisk(path string) error {
 	return os.Rename(tmp, path)
 }
 
-const persistMinInterval = 10 * time.Second
+const persistMinInterval = 2 * time.Second
 
 func maybePersist(cfg pluginConfig) {
 	if !cfg.PersistState {
 		return
 	}
-	globalState.mu.Lock()
-	if !globalState.lastPersistAt.IsZero() && time.Since(globalState.lastPersistAt) < persistMinInterval {
-		globalState.mu.Unlock()
+	s := globalState
+	s.mu.Lock()
+	s.persistDirty = true
+	s.persistPath = cfg.StatePath
+	if s.persistTimer == nil {
+		delay := time.Duration(0)
+		if !s.lastPersistAt.IsZero() {
+			elapsed := time.Since(s.lastPersistAt)
+			if elapsed < persistMinInterval {
+				delay = persistMinInterval - elapsed
+			}
+		}
+		s.persistTimer = time.AfterFunc(delay, func() {
+			flushPersist(s)
+		})
+	}
+	s.mu.Unlock()
+}
+
+func flushPersist(s *routerState) {
+	if s == nil {
 		return
 	}
-	globalState.lastPersistAt = time.Now()
-	globalState.mu.Unlock()
+	s.mu.Lock()
+	s.persistTimer = nil
+	if !s.persistDirty || strings.TrimSpace(s.persistPath) == "" {
+		s.mu.Unlock()
+		return
+	}
+	path := s.persistPath
+	s.persistDirty = false
+	s.lastPersistAt = time.Now()
+	s.mu.Unlock()
 
-	if err := globalState.saveToDisk(cfg.StatePath); err != nil {
+	if err := s.saveToDisk(path); err != nil {
 		logWarn("persist state failed: %v", err)
+		s.mu.Lock()
+		s.persistDirty = true
+		if s.persistTimer == nil {
+			s.persistTimer = time.AfterFunc(persistMinInterval, func() {
+				flushPersist(s)
+			})
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -174,7 +214,17 @@ func forcePersist(cfg pluginConfig) {
 	if !cfg.PersistState {
 		return
 	}
-	if err := globalState.saveToDisk(cfg.StatePath); err != nil {
+	s := globalState
+	s.mu.Lock()
+	if s.persistTimer != nil {
+		s.persistTimer.Stop()
+		s.persistTimer = nil
+	}
+	s.persistDirty = false
+	s.persistPath = cfg.StatePath
+	s.lastPersistAt = time.Now()
+	s.mu.Unlock()
+	if err := s.saveToDisk(cfg.StatePath); err != nil {
 		logWarn("persist state failed: %v", err)
 	}
 }

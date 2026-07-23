@@ -60,7 +60,10 @@ func handleUsageRaw(rec wireUsageRecord) {
 func applyUsage(provider, authID, authIndex string, failed bool, status int, body string, total, in, out, reason int64) {
 	cfg := loadConfig()
 	provider = strings.TrimSpace(provider)
-	if provider != "" && !cfg.providerAllowed(provider) {
+	// Usage records without an explicit xAI provider are deliberately ignored.
+	// This is the second isolation gate after scheduler.pick and guarantees that
+	// the plugin cannot mutate routing state for Codex, OpenAI, Claude or Gemini.
+	if !cfg.providerAllowed(provider) {
 		return
 	}
 	id := strings.TrimSpace(authID)

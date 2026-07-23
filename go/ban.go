@@ -36,6 +36,8 @@ func classifyFailure(status int, body string, cfg pluginConfig) failClass {
 		"subscription:free-usage-exhausted",
 		"used all the included free",
 		"included free usage",
+		"free usage for model",
+		"usage resets over a rolling 24-hour window",
 	) {
 		return failClass{Reason: banReasonQuota, Seconds: cfg.BanQuotaSeconds, Snippet: snippet}
 	}
@@ -45,16 +47,16 @@ func classifyFailure(status int, body string, cfg pluginConfig) failClass {
 	if containsAny(bodyLower,
 		"permission-denied",
 		"access to the chat endpoint is denied",
-		"invalid_token",
-		"invalid token",
-		"token has expired",
-		"token expired",
+		"account is suspended",
+		"account suspended",
+		"account disabled",
+		"credential revoked",
 	) {
 		return failClass{Reason: banReasonAuthDead, Seconds: cfg.BanAuthDeadSeconds, Snippet: snippet}
 	}
 	if (status == 401 || status == 403) && strings.TrimSpace(body) != "" {
 		// Non-empty 401/403 body: treat as auth_dead for xAI-style denied payloads.
-		if containsAny(bodyLower, "unauthorized", "forbidden", "denied", "revoked") || status == 403 {
+		if containsAny(bodyLower, "unauthorized", "forbidden", "denied", "revoked", "suspended", "disabled") {
 			return failClass{Reason: banReasonAuthDead, Seconds: cfg.BanAuthDeadSeconds, Snippet: snippet}
 		}
 	}
@@ -62,10 +64,12 @@ func classifyFailure(status int, body string, cfg pluginConfig) failClass {
 	// RPS / rate limit.
 	if status == 429 || containsAny(bodyLower,
 		"resource-exhausted",
+		"some resource has been exhausted",
 		"requests per second",
 		"rate limit",
 		"rate_limit",
 		"too many requests",
+		"you are sending requests too quickly",
 	) {
 		return failClass{Reason: banReasonRPS, Seconds: cfg.BanRPSSeconds, Snippet: snippet}
 	}

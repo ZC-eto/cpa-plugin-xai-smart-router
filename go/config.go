@@ -8,6 +8,8 @@ import (
 )
 
 const (
+	xaiProvider             = "xai"
+	minimumQuotaBanSeconds  = 24 * 60 * 60
 	strategySpread          = "spread"
 	strategyStickyOnly      = "sticky_only"
 	strategyFillFirstLegacy = "fill_first_legacy"
@@ -15,22 +17,24 @@ const (
 
 // pluginConfig is loaded from plugins.configs.xai-smart-router YAML.
 type pluginConfig struct {
-	Providers               []string `yaml:"providers"`
-	Strategy                string   `yaml:"strategy"`
-	SessionTTLSeconds       int      `yaml:"session_ttl_seconds"`
-	SessionKeyIncludeModel  bool     `yaml:"session_key_include_model"`
-	BanQuotaSeconds         int      `yaml:"ban_quota_seconds"`
-	BanRPSSeconds           int      `yaml:"ban_rps_seconds"`
-	BanAuthDeadSeconds      int      `yaml:"ban_auth_dead_seconds"`
-	BanOtherSeconds         int      `yaml:"ban_other_seconds"`
-	BanOnSuccessClearRPS    bool     `yaml:"ban_on_success_clear_rps"`
-	PreferNeverUsed         bool     `yaml:"prefer_never_used"`
-	SkipNonReady            bool     `yaml:"skip_non_ready"`
-	RecentFailAvoidSeconds  int      `yaml:"recent_fail_avoid_seconds"`
-	PersistState            bool     `yaml:"persist_state"`
-	StatePath               string   `yaml:"state_path"`
-	LogPicks                bool     `yaml:"log_picks"`
-	// providersAll is true when config explicitly wants all providers (empty list after normalize).
+	Providers              []string `yaml:"providers"`
+	Strategy               string   `yaml:"strategy"`
+	SessionSticky          bool     `yaml:"session_sticky"`
+	SessionTTLSeconds      int      `yaml:"session_ttl_seconds"`
+	SessionKeyIncludeModel bool     `yaml:"session_key_include_model"`
+	BanQuotaSeconds        int      `yaml:"ban_quota_seconds"`
+	BanRPSSeconds          int      `yaml:"ban_rps_seconds"`
+	BanAuthDeadSeconds     int      `yaml:"ban_auth_dead_seconds"`
+	BanOtherSeconds        int      `yaml:"ban_other_seconds"`
+	BanOnSuccessClearRPS   bool     `yaml:"ban_on_success_clear_rps"`
+	PreferNeverUsed        bool     `yaml:"prefer_never_used"`
+	SkipNonReady           bool     `yaml:"skip_non_ready"`
+	RecentFailAvoidSeconds int      `yaml:"recent_fail_avoid_seconds"`
+	PersistState           bool     `yaml:"persist_state"`
+	StatePath              string   `yaml:"state_path"`
+	LogPicks               bool     `yaml:"log_picks"`
+	// Providers is retained for backward-compatible YAML decoding. The plugin is
+	// intentionally hard-scoped to xai and normalizeConfig always resets it.
 	providersAll bool
 	providerSet  map[string]struct{}
 }
@@ -39,19 +43,20 @@ var currentConfig atomic.Value // stores pluginConfig
 
 func defaultConfig() pluginConfig {
 	cfg := pluginConfig{
-		Providers:              []string{"xai"},
+		Providers:              []string{xaiProvider},
 		Strategy:               strategySpread,
+		SessionSticky:          false,
 		SessionTTLSeconds:      3600,
 		SessionKeyIncludeModel: true,
-		BanQuotaSeconds:        28800,
+		BanQuotaSeconds:        minimumQuotaBanSeconds,
 		BanRPSSeconds:          300,
 		BanAuthDeadSeconds:     86400,
 		BanOtherSeconds:        0,
-		BanOnSuccessClearRPS:   true,
-		PreferNeverUsed:        true,
+		BanOnSuccessClearRPS:   false,
+		PreferNeverUsed:        false,
 		SkipNonReady:           true,
-		RecentFailAvoidSeconds: 45,
-		PersistState:           false,
+		RecentFailAvoidSeconds: 300,
+		PersistState:           true,
 		StatePath:              "plugins/xai-smart-router/state.json",
 		LogPicks:               false,
 	}
@@ -68,8 +73,10 @@ func normalizeConfig(cfg pluginConfig) pluginConfig {
 	if cfg.SessionTTLSeconds <= 0 {
 		cfg.SessionTTLSeconds = 3600
 	}
-	if cfg.BanQuotaSeconds < 0 {
-		cfg.BanQuotaSeconds = 0
+	// Free-tier exhaustion is a rolling 24-hour window. Do not allow a stale or
+	// accidental config value to shorten the account-wide protection window.
+	if cfg.BanQuotaSeconds < minimumQuotaBanSeconds {
+		cfg.BanQuotaSeconds = minimumQuotaBanSeconds
 	}
 	if cfg.BanRPSSeconds < 0 {
 		cfg.BanRPSSeconds = 0
@@ -87,29 +94,11 @@ func normalizeConfig(cfg pluginConfig) pluginConfig {
 		cfg.StatePath = "plugins/xai-smart-router/state.json"
 	}
 
-	// providers:
-	//   - omitted / default path: ["xai"]
-	//   - explicit empty list []: all providers
-	//   - non-empty: filter
-	cfg.providerSet = make(map[string]struct{})
-	if cfg.Providers == nil {
-		cfg.Providers = []string{"xai"}
-	}
-	if len(cfg.Providers) == 0 {
-		cfg.providersAll = true
-	} else {
-		cfg.providersAll = false
-		for _, p := range cfg.Providers {
-			p = strings.ToLower(strings.TrimSpace(p))
-			if p == "" {
-				continue
-			}
-			cfg.providerSet[p] = struct{}{}
-		}
-		if len(cfg.providerSet) == 0 {
-			cfg.providersAll = true
-		}
-	}
+	// This plugin must never influence non-xAI providers. Keep accepting the
+	// legacy providers key, but ignore its value and hard-lock the runtime scope.
+	cfg.Providers = []string{xaiProvider}
+	cfg.providersAll = false
+	cfg.providerSet = map[string]struct{}{xaiProvider: {}}
 	return cfg
 }
 
@@ -137,6 +126,9 @@ func decodeConfigYAML(raw []byte) (pluginConfig, error) {
 	}
 	if _, ok := rawMap["strategy"]; ok && strings.TrimSpace(overlay.Strategy) != "" {
 		merged.Strategy = overlay.Strategy
+	}
+	if _, ok := rawMap["session_sticky"]; ok {
+		merged.SessionSticky = overlay.SessionSticky
 	}
 	if _, ok := rawMap["session_ttl_seconds"]; ok {
 		merged.SessionTTLSeconds = overlay.SessionTTLSeconds
@@ -193,10 +185,5 @@ func storeConfig(cfg pluginConfig) {
 }
 
 func (c pluginConfig) providerAllowed(provider string) bool {
-	if c.providersAll {
-		return true
-	}
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	_, ok := c.providerSet[provider]
-	return ok
+	return strings.EqualFold(strings.TrimSpace(provider), xaiProvider)
 }

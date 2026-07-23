@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -10,8 +11,17 @@ import (
 )
 
 func resetStateForTest() {
+	if globalState != nil {
+		globalState.mu.Lock()
+		if globalState.persistTimer != nil {
+			globalState.persistTimer.Stop()
+		}
+		globalState.mu.Unlock()
+	}
 	globalState = newRouterState()
-	storeConfig(defaultConfig())
+	cfg := defaultConfig()
+	cfg.PersistState = false
+	storeConfig(cfg)
 }
 
 func TestDecodeConfigDefaultsAndOverlay(t *testing.T) {
@@ -31,24 +41,34 @@ providers:
 	if cfg.BanRPSSeconds != 120 {
 		t.Fatalf("ban_rps=%d", cfg.BanRPSSeconds)
 	}
-	if cfg.BanQuotaSeconds != 28800 {
+	if cfg.BanQuotaSeconds != minimumQuotaBanSeconds {
 		t.Fatalf("quota default lost: %d", cfg.BanQuotaSeconds)
 	}
-	if !cfg.providerAllowed("xai") || !cfg.providerAllowed("codex") {
-		t.Fatal("providers filter")
+	if !cfg.providerAllowed("xai") || cfg.providerAllowed("codex") {
+		t.Fatal("provider isolation")
 	}
 	if cfg.providerAllowed("claude") {
 		t.Fatal("claude should be denied")
 	}
 }
 
-func TestDecodeConfigEmptyProvidersMeansAll(t *testing.T) {
-	cfg, err := decodeConfigYAML([]byte("providers: []\n"))
+func TestProviderScopeIsAlwaysXAI(t *testing.T) {
+	cfg, err := decodeConfigYAML([]byte("providers: [codex, gemini]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.providersAll || !cfg.providerAllowed("anything") {
-		t.Fatalf("expected all providers, got all=%v", cfg.providersAll)
+	if !cfg.providerAllowed("xai") || cfg.providerAllowed("codex") || cfg.providerAllowed("") {
+		t.Fatalf("provider isolation failed: providers=%v all=%v", cfg.Providers, cfg.providersAll)
+	}
+}
+
+func TestQuotaBanCannotBeConfiguredBelow24Hours(t *testing.T) {
+	cfg, err := decodeConfigYAML([]byte("ban_quota_seconds: 60\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BanQuotaSeconds != minimumQuotaBanSeconds {
+		t.Fatalf("quota ban=%d want=%d", cfg.BanQuotaSeconds, minimumQuotaBanSeconds)
 	}
 }
 
@@ -84,6 +104,14 @@ func TestClassifyFailure(t *testing.T) {
 	if c.Reason != banReasonRPS {
 		t.Fatalf("rps: %+v", c)
 	}
+	c = classifyFailure(429, `Free usage for model grok has been exhausted; usage resets over a rolling 24-hour window`, cfg)
+	if c.Reason != banReasonQuota || c.Seconds != minimumQuotaBanSeconds {
+		t.Fatalf("rolling quota: %+v", c)
+	}
+	c = classifyFailure(429, `Some resource has been exhausted. You are sending requests too quickly.`, cfg)
+	if c.Reason != banReasonRPS || c.Seconds != cfg.BanRPSSeconds {
+		t.Fatalf("fast-request rps: %+v", c)
+	}
 	c = classifyFailure(403, `permission-denied Access to the chat endpoint is denied`, cfg)
 	if c.Reason != banReasonAuthDead {
 		t.Fatalf("auth: %+v", c)
@@ -94,6 +122,8 @@ func TestSpreadPrefersNeverUsedAndSticky(t *testing.T) {
 	resetStateForTest()
 	cfg := defaultConfig()
 	cfg.LogPicks = false
+	cfg.SessionSticky = true
+	cfg.PreferNeverUsed = true
 	storeConfig(cfg)
 
 	cands := []pluginapi.SchedulerAuthCandidate{
@@ -141,6 +171,7 @@ func TestSpreadPrefersNeverUsedAndSticky(t *testing.T) {
 func TestBanSkipsCandidate(t *testing.T) {
 	resetStateForTest()
 	cfg := defaultConfig()
+	cfg.PersistState = false
 	storeConfig(cfg)
 
 	// ban a1 for quota
@@ -187,9 +218,10 @@ func TestUsageQuotaBan(t *testing.T) {
 	}
 }
 
-func TestSuccessClearsRPSBanOnly(t *testing.T) {
+func TestSuccessDoesNotClearBansByDefault(t *testing.T) {
 	resetStateForTest()
 	cfg := defaultConfig()
+	cfg.PersistState = false
 	storeConfig(cfg)
 
 	globalState.mu.Lock()
@@ -199,10 +231,10 @@ func TestSuccessClearsRPSBanOnly(t *testing.T) {
 	handleUsage(pluginapi.UsageRecord{Provider: "xai", AuthID: "x", Failed: false, Detail: pluginapi.UsageDetail{TotalTokens: 5}})
 
 	globalState.mu.Lock()
-	banned, _ := globalState.isBanned("x", time.Now())
+	banned, reason := globalState.isBanned("x", time.Now())
 	globalState.mu.Unlock()
-	if banned {
-		t.Fatal("rps ban should clear on success")
+	if !banned || reason != banReasonRPS {
+		t.Fatalf("rps ban must remain by default: banned=%v reason=%s", banned, reason)
 	}
 
 	globalState.mu.Lock()
@@ -210,10 +242,30 @@ func TestSuccessClearsRPSBanOnly(t *testing.T) {
 	globalState.mu.Unlock()
 	handleUsage(pluginapi.UsageRecord{Provider: "xai", AuthID: "y", Failed: false})
 	globalState.mu.Lock()
-	banned, reason := globalState.isBanned("y", time.Now())
+	banned, reason = globalState.isBanned("y", time.Now())
 	globalState.mu.Unlock()
 	if !banned || reason != banReasonQuota {
 		t.Fatalf("quota ban must remain: banned=%v reason=%s", banned, reason)
+	}
+}
+
+func TestRPSBanCanBeExplicitlyClearedOnSuccess(t *testing.T) {
+	resetStateForTest()
+	cfg := defaultConfig()
+	cfg.BanOnSuccessClearRPS = true
+	cfg.PersistState = false
+	storeConfig(cfg)
+
+	globalState.mu.Lock()
+	globalState.applyBan("x", failClass{Reason: banReasonRPS, Seconds: 300}, time.Now())
+	globalState.mu.Unlock()
+	handleUsage(pluginapi.UsageRecord{Provider: "xai", AuthID: "x", Failed: false})
+
+	globalState.mu.Lock()
+	banned, _ := globalState.isBanned("x", time.Now())
+	globalState.mu.Unlock()
+	if banned {
+		t.Fatal("explicit clear_rps=true should clear the RPS ban")
 	}
 }
 
@@ -235,6 +287,110 @@ func TestProviderPassthrough(t *testing.T) {
 	}
 }
 
+func TestUsageIgnoresNonXAIAndMissingProvider(t *testing.T) {
+	resetStateForTest()
+	for _, provider := range []string{"codex", "gemini", ""} {
+		handleUsage(pluginapi.UsageRecord{
+			Provider: provider,
+			AuthID:   "foreign-" + provider,
+			Failed:   true,
+			Failure: pluginapi.UsageFailure{
+				StatusCode: 429,
+				Body:       `{"code":"subscription:free-usage-exhausted"}`,
+			},
+		})
+	}
+	globalState.mu.Lock()
+	count := len(globalState.auths)
+	globalState.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("non-xAI usage mutated %d auth states", count)
+	}
+}
+
+func TestSpreadDefaultDoesNotStickSameSession(t *testing.T) {
+	resetStateForTest()
+	req := pluginapi.SchedulerPickRequest{
+		Provider: "xai",
+		Model:    "grok-4.5",
+		Options: pluginapi.SchedulerOptions{
+			Headers: map[string][]string{"X-Session-ID": {"same-session"}},
+		},
+		Candidates: []pluginapi.SchedulerAuthCandidate{
+			{ID: "a1", Provider: "xai", Status: "active"},
+			{ID: "a2", Provider: "xai", Status: "active"},
+		},
+	}
+	first, err := pickAuth(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := pickAuth(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.AuthID == "" || second.AuthID == "" || first.AuthID == second.AuthID {
+		t.Fatalf("default spread must rotate same session: first=%+v second=%+v", first, second)
+	}
+}
+
+func TestSchedulerFiltersForeignCandidates(t *testing.T) {
+	resetStateForTest()
+	req := pluginapi.SchedulerPickRequest{
+		Provider: "xai",
+		Model:    "grok-4.5",
+		Candidates: []pluginapi.SchedulerAuthCandidate{
+			{ID: "codex-auth", Provider: "codex", Status: "active"},
+			{ID: "xai-auth", Provider: "xai", Status: "active"},
+		},
+	}
+	resp, err := pickAuth(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Handled || resp.AuthID != "xai-auth" {
+		t.Fatalf("foreign candidate selected: %+v", resp)
+	}
+}
+
+func TestQuotaBanIsAccountWideAcrossModels(t *testing.T) {
+	resetStateForTest()
+	handleUsage(pluginapi.UsageRecord{
+		Provider: "xai",
+		Model:    "grok-4.5-build-free",
+		AuthID:   "quota-auth",
+		Failed:   true,
+		Failure: pluginapi.UsageFailure{
+			StatusCode: 429,
+			Body:       `{"code":"subscription:free-usage-exhausted"}`,
+		},
+	})
+
+	req := pluginapi.SchedulerPickRequest{
+		Provider: "xai",
+		Model:    "grok-another-model",
+		Candidates: []pluginapi.SchedulerAuthCandidate{
+			{ID: "quota-auth", Provider: "xai", Status: "active"},
+			{ID: "healthy-auth", Provider: "xai", Status: "active"},
+		},
+	}
+	resp, err := pickAuth(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.AuthID != "healthy-auth" {
+		t.Fatalf("quota ban must apply across xAI models: %+v", resp)
+	}
+
+	globalState.mu.Lock()
+	st := globalState.auths["quota-auth"]
+	remaining := time.Until(st.BannedUntil)
+	globalState.mu.Unlock()
+	if remaining < 23*time.Hour+59*time.Minute || remaining > 24*time.Hour+time.Minute {
+		t.Fatalf("quota remaining=%v want about 24h", remaining)
+	}
+}
+
 func TestStickyOnlyDelegates(t *testing.T) {
 	resetStateForTest()
 	cfg := defaultConfig()
@@ -248,7 +404,7 @@ func TestStickyOnlyDelegates(t *testing.T) {
 			Headers: map[string][]string{"X-Session-ID": {"s-st"}},
 		},
 		Candidates: []pluginapi.SchedulerAuthCandidate{
-			{ID: "a1", Status: "active"},
+			{ID: "a1", Provider: "xai", Status: "active"},
 		},
 	}
 	resp, err := pickAuth(req)
@@ -285,7 +441,7 @@ func TestHandleMethodPick(t *testing.T) {
 			Headers: map[string][]string{"X-Session-ID": {"rpc-1"}},
 		},
 		Candidates: []pluginapi.SchedulerAuthCandidate{
-			{ID: "z1", Status: "active"},
+			{ID: "z1", Provider: "xai", Status: "active"},
 		},
 	}
 	raw, _ := json.Marshal(req)
@@ -309,6 +465,7 @@ func TestHandleMethodPick(t *testing.T) {
 func TestStickyIgnoresRecentFail(t *testing.T) {
 	resetStateForTest()
 	cfg := defaultConfig()
+	cfg.SessionSticky = true
 	cfg.RecentFailAvoidSeconds = 60
 	storeConfig(cfg)
 
@@ -320,8 +477,8 @@ func TestStickyIgnoresRecentFail(t *testing.T) {
 			Headers: map[string][]string{"X-Session-ID": {"sticky-rf"}},
 		},
 		Candidates: []pluginapi.SchedulerAuthCandidate{
-			{ID: "a1", Status: "active"},
-			{ID: "a2", Status: "active"},
+			{ID: "a1", Provider: "xai", Status: "active"},
+			{ID: "a2", Provider: "xai", Status: "active"},
 		},
 	}
 	resp, err := pickAuth(req)
@@ -345,6 +502,9 @@ func TestStickyIgnoresRecentFail(t *testing.T) {
 
 func TestStickyDropsOnSoftBan(t *testing.T) {
 	resetStateForTest()
+	cfg := defaultConfig()
+	cfg.SessionSticky = true
+	storeConfig(cfg)
 	req := pluginapi.SchedulerPickRequest{
 		Provider: "xai",
 		Model:    "grok-4.5",
@@ -352,8 +512,8 @@ func TestStickyDropsOnSoftBan(t *testing.T) {
 			Headers: map[string][]string{"X-Session-ID": {"sticky-ban"}},
 		},
 		Candidates: []pluginapi.SchedulerAuthCandidate{
-			{ID: "a1", Status: "active"},
-			{ID: "a2", Status: "active"},
+			{ID: "a1", Provider: "xai", Status: "active"},
+			{ID: "a2", Provider: "xai", Status: "active"},
 		},
 	}
 	resp, err := pickAuth(req)
@@ -395,6 +555,14 @@ func TestBare401WithoutBodyNotAuthDead(t *testing.T) {
 	}
 }
 
+func TestExpiredTokenIsNotLongBanned(t *testing.T) {
+	cfg := defaultConfig()
+	c := classifyFailure(401, `{"error":"token expired"}`, cfg)
+	if c.Reason == banReasonAuthDead || c.Seconds != 0 {
+		t.Fatalf("refreshable token error must not be long-banned: %+v", c)
+	}
+}
+
 func TestSpreadMixGivesWarmSlotEventually(t *testing.T) {
 	resetStateForTest()
 	cfg := defaultConfig()
@@ -406,9 +574,9 @@ func TestSpreadMixGivesWarmSlotEventually(t *testing.T) {
 	globalState.mu.Unlock()
 
 	cands := []pluginapi.SchedulerAuthCandidate{
-		{ID: "warm1", Status: "active"},
-		{ID: "cold1", Status: "active"},
-		{ID: "cold2", Status: "active"},
+		{ID: "warm1", Provider: "xai", Status: "active"},
+		{ID: "cold1", Provider: "xai", Status: "active"},
+		{ID: "cold2", Provider: "xai", Status: "active"},
 	}
 	// 4 new sessions: slots 0,1,2 cold; 3 all (can hit warm).
 	sawWarm := false
@@ -477,5 +645,41 @@ func TestPersistLoadOnce(t *testing.T) {
 	globalState.mu.Unlock()
 	if !okB {
 		t.Fatal("second load must not clobber in-memory state")
+	}
+}
+
+func TestMaybePersistFlushesTrailingDirtyState(t *testing.T) {
+	resetStateForTest()
+	cfg := defaultConfig()
+	dir := t.TempDir()
+	cfg.StatePath = dir + "/state.json"
+	storeConfig(cfg)
+
+	globalState.mu.Lock()
+	globalState.applyBan("trailing-ban", failClass{Reason: banReasonQuota, Seconds: minimumQuotaBanSeconds}, time.Now())
+	globalState.lastPersistAt = time.Now().Add(-persistMinInterval + 50*time.Millisecond)
+	globalState.mu.Unlock()
+	maybePersist(cfg)
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := os.Stat(cfg.StatePath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deferred persist did not flush trailing dirty state")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	loaded := newRouterState()
+	if err := loaded.loadFromDisk(cfg.StatePath); err != nil {
+		t.Fatal(err)
+	}
+	loaded.mu.Lock()
+	banned, reason := loaded.isBanned("trailing-ban", time.Now())
+	loaded.mu.Unlock()
+	if !banned || reason != banReasonQuota {
+		t.Fatalf("persisted ban missing: banned=%v reason=%s", banned, reason)
 	}
 }

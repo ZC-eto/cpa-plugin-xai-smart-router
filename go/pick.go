@@ -11,11 +11,8 @@ import (
 func pickAuth(req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
 	cfg := loadConfig()
 	provider := strings.TrimSpace(req.Provider)
-	if provider == "" && len(req.Providers) > 0 {
-		provider = strings.TrimSpace(req.Providers[0])
-	}
 	if !cfg.providerAllowed(provider) {
-		// Not our provider — let host handle.
+		// Strict isolation boundary: mixed and non-xAI routes always use the host.
 		return pluginapi.SchedulerPickResponse{Handled: false}, nil
 	}
 
@@ -24,7 +21,11 @@ func pickAuth(req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickRespon
 	avoid := time.Duration(cfg.RecentFailAvoidSeconds) * time.Second
 
 	sessionID := extractSessionID(req.Options)
-	cacheKey := sessionCacheKey(sessionID, req.Model, cfg.SessionKeyIncludeModel)
+	stickyEnabled := cfg.SessionSticky || cfg.Strategy == strategyStickyOnly
+	cacheKey := ""
+	if stickyEnabled {
+		cacheKey = sessionCacheKey(sessionID, req.Model, cfg.SessionKeyIncludeModel)
+	}
 
 	globalState.mu.Lock()
 	defer globalState.mu.Unlock()
@@ -129,6 +130,9 @@ func findStickyCandidate(cands []pluginapi.SchedulerAuthCandidate, authID string
 	}
 	for i := range cands {
 		c := &cands[i]
+		if !cfg.providerAllowed(c.Provider) {
+			continue
+		}
 		if strings.TrimSpace(c.ID) != authID {
 			continue
 		}
@@ -146,6 +150,9 @@ func findStickyCandidate(cands []pluginapi.SchedulerAuthCandidate, authID string
 func filterReady(cands []pluginapi.SchedulerAuthCandidate, cfg pluginConfig, now time.Time, avoid time.Duration) []pluginapi.SchedulerAuthCandidate {
 	out := make([]pluginapi.SchedulerAuthCandidate, 0, len(cands))
 	for _, c := range cands {
+		if !cfg.providerAllowed(c.Provider) {
+			continue
+		}
 		id := strings.TrimSpace(c.ID)
 		if id == "" {
 			continue

@@ -7,8 +7,8 @@ CLIProxyAPI **Scheduler + Usage** 插件：解决 Grok/xAI 免费池在多会话
 | 插件 ID / 配置键 | `xai-smart-router` |
 | 能力 | `scheduler` + `usage_plugin` |
 | 语言 | Go（`c-shared`） |
-| 版本 | `0.1.0` |
-| 默认作用范围 | `provider=xai`（可配置） |
+| 版本 | `0.2.0` |
+| 作用范围 | 固定 `provider=xai`，不可扩展到其它 provider |
 | 仓库 | https://github.com/ZC-eto/cpa-plugin-xai-smart-router |
 
 ---
@@ -29,12 +29,13 @@ plugins:
     xai-smart-router:
       enabled: true
       priority: 10
-      providers:
-        - xai
       strategy: spread
-      ban_quota_seconds: 28800
+      session_sticky: false
+      ban_quota_seconds: 86400
       ban_rps_seconds: 300
-      prefer_never_used: true
+      ban_on_success_clear_rps: false
+      prefer_never_used: false
+      persist_state: true
       log_picks: true   # 上线观察期建议开，稳定后关
 ```
 
@@ -47,7 +48,7 @@ plugins:
 ```bash
 curl -X POST \
   -H "Authorization: Bearer YOUR_MANAGEMENT_KEY" \
-  "https://YOUR_CPA_HOST/v0/management/plugin-store/xai-smart-router/install?source=YOUR_SOURCE_ID&version=v0.1.0"
+  "https://YOUR_CPA_HOST/v0/management/plugin-store/xai-smart-router/install?source=YOUR_SOURCE_ID&version=v0.2.0"
 ```
 
 ### 方式 B：手动安装
@@ -55,24 +56,16 @@ curl -X POST \
 从 [Releases](https://github.com/ZC-eto/cpa-plugin-xai-smart-router/releases) 下载与宿主匹配的 zip，解压后放入：
 
 ```text
-plugins/linux/amd64/xai-smart-router-v0.1.0.so
+plugins/linux/amd64/xai-smart-router-v0.2.0.so
 ```
 
 并写入 `plugins.configs.xai-smart-router`（见上）。
 
 **全局只能有一个 Scheduler 插件生效**；安装时请关闭其它 `capabilities.scheduler=true` 的插件。
 
-### 推荐宿主配置（插件外）
+### 宿主全局配置
 
-```yaml
-routing:
-  strategy: round-robin
-  session-affinity: true
-  session-affinity-ttl: "1h"
-request-retry: 3
-max-retry-credentials: 8
-disable-cooling: false
-```
+无需为了本插件修改 CPA 的全局 `routing`、`session-affinity` 或 retry 配置。Scheduler 插件在宿主内置 selector 之前执行：xAI 请求由本插件选号，非 xAI 请求返回 `Handled=false` 后继续使用宿主原有策略，因此不会改变 DeepSeek、Codex、OpenAI/ChatGPT、Claude、Gemini 等 provider 的行为。
 
 ---
 
@@ -91,9 +84,9 @@ disable-cooling: false
 
 本插件**不**消灭 free 额度物理上限，而是让调度行为正确：
 
-1. **同会话粘账号**（减少会话内身份抖动 / RPS 尖刺）
-2. **跨会话分散账号**（把 1000+ 号真正用起来）
-3. **按失败类型分级软禁用**（额度长禁、RPS 短禁、死号长禁）
+1. **默认按请求分散账号**（把 1000+ 号真正用起来，降低单账号 RPS）
+2. **可选同会话粘账号**（仅在明确需要上游会话连续性时开启）
+3. **按失败类型做账号级软禁用**（额度 24h、RPS 短禁、死号长禁）
 4. 与宿主自带 cooldown / retry **叠加**，不替换宿主安全网
 
 ---
@@ -102,8 +95,8 @@ disable-cooling: false
 
 | 功能 | 说明 |
 |------|------|
-| Session sticky | 从 Header/Metadata 提取 session，同 session(+model) 复用同一 auth；**不受** `recent_fail_avoid` 影响（仅 soft-ban / non-ready 会打断） |
-| Spread 首次分配 | 新 session / 无 session：ready 上 RR；`prefer_never_used` 时约 **3/4 冷号探索 + 1/4 全池**，避免热号饿死 |
+| Session sticky | 默认关闭；开启 `session_sticky` 后，同 session(+model) 复用同一 auth |
+| Spread 分配 | 默认每个请求在全部 ready xAI 账号上 RR；可选冷号探索 |
 | 分级 soft-ban | 解析 `usage.handle` 失败 body/status，写入 `banned_until` |
 | 候选过滤 | 跳过 ban 中、非 ready、provider 不匹配、近期刚失败的号 |
 | 健康计数 | 每 auth 累计 success/fail/token，供 least-used 倾向与观测 |
@@ -122,20 +115,20 @@ disable-cooling: false
 客户端请求
   → 宿主准备 Candidates（可用 auth 列表）
   → scheduler.pick（本插件）
-       1. 若 provider 不在作用范围 → Handled=false（回落宿主）
+       1. 若 provider 不是严格的 `xai` → Handled=false（回落宿主）
        2. 提取 session_id
        3. 过滤 ready 候选（skip ban / non-ready / recent-fail）
-       4. sticky 命中且未 soft-ban / host 仍 ready → 返回该 AuthID（**忽略** recent_fail 窗口）
+       4. 仅当 `session_sticky=true`：sticky 命中且未 soft-ban / host 仍 ready → 返回该 AuthID
        5. 否则按 strategy 在 ready（排除 recent_fail）上选号 → 写入 session 映射 → 返回 AuthID
   → 宿主用选中 auth 调 cli-chat-proxy
   → usage.handle（本插件）
-       成功：success++、token 累加；可选清除 RPS 短 ban
+       成功：success++、token 累加；默认不提前清除任何 ban
        失败：分类 → soft-ban → 清除相关 session 绑定
   → 宿主仍可按自身逻辑 suspend / 换号重试
        再次 pick 时插件继续避开已 ban 的号
 ```
 
-### 3.2 Session 提取（与宿主 SessionAffinity 对齐）
+### 3.2 Session 提取（仅 `session_sticky=true` 时参与选号）
 
 优先级从高到低：
 
@@ -162,7 +155,7 @@ TTL：`session_ttl_seconds`（默认 3600）。访问命中可刷新 TTL。
 
 | 检查 | 条件 |
 |------|------|
-| Provider | 空配置=全部；否则 provider 在 `providers` 列表中（大小写不敏感） |
+| Provider | 请求与候选都必须是严格的 `xai`；其它 provider 直接旁路 |
 | Host status | `skip_non_ready=true` 时，status 空或 ready/active/available 才可进；disabled/cooldown 等跳过 |
 | Soft-ban | `now < banned_until` → 跳过（**sticky 也会检查**） |
 | Recent fail | 本 auth 在 `recent_fail_avoid_seconds` 内失败过 → **仅新分配/rebind 跳过**；**sticky 命中不受影响** |
@@ -175,11 +168,12 @@ TTL：`session_ttl_seconds`（默认 3600）。访问命中可刷新 TTL。
 
 #### `spread`（默认，生产推荐）
 
-1. Sticky 命中且未 soft-ban / host 仍 ready → 用绑定 auth（**忽略 recent_fail**）  
-2. 否则新分配：  
-   - `prefer_never_used=true` 且仍有冷号时：约 **3/4** 次只在冷号池 RR，**1/4** 次在全部 ready RR（避免已验证号饿死）  
-   - 无冷号时：全部 ready RR  
-3. RR 游标按 `provider|model|bucket` 分片（`cold` / `all` / `mix`），互不干扰  
+1. 默认 `session_sticky=false`，每个请求都进入分散分配。
+2. `session_sticky=true` 时，sticky 命中且未 soft-ban / host 仍 ready → 用绑定 auth。
+3. 新分配：
+   - `prefer_never_used=true` 且仍有冷号时：约 **3/4** 次只在冷号池 RR，**1/4** 次在全部 ready RR（避免已验证号饿死）
+   - 无冷号时：全部 ready RR
+4. RR 游标按 `provider|model|bucket` 分片（`cold` / `all` / `mix`），互不干扰
 
 **故意不使用 fill-first** 作为新会话默认，否则 R1 复现。
 
@@ -200,19 +194,20 @@ TTL：`session_ttl_seconds`（默认 3600）。访问命中可刷新 TTL。
 
 | 类型 | 识别启发式 | 默认时长配置键 | 默认秒 |
 |------|------------|----------------|--------|
-| `quota` | body 含 `free-usage-exhausted`、`subscription:free-usage`、`included free usage` 等（**不含**裸 `subscription:`） | `ban_quota_seconds` | 28800（8h） |
+| `quota` | body 含 `free-usage-exhausted`、`subscription:free-usage`、`included free usage` 等（**不含**裸 `subscription:`） | `ban_quota_seconds` | 86400（24h，最小值） |
 | `rps` | status 429 或 body 含 `resource-exhausted` / `Requests per Second` / `rate limit`，且不是 quota | `ban_rps_seconds` | 300（5min） |
 | `auth_dead` | body 含 `permission-denied` / chat denied / invalid token，或 **带 body 的** 401/403 | `ban_auth_dead_seconds` | 86400（24h） |
 | `other` | 其它 Failed（含空 body 的 401/403，避免误长禁可刷新 token） | `ban_other_seconds`（0=不 ban） | 0 |
 
 规则：
 
-- 同一 auth 再次失败：取 **更晚的** `banned_until`（不缩短已有更长 ban）  
-- 成功：  
-  - `success++`，累加 `Detail.TotalTokens`（或 input+output）  
-  - 若 `ban_on_success_clear_rps=true` 且当前 ban reason 是 `rps` → 立即解禁  
-  - **不会**因一次成功清除 `quota` / `auth_dead`  
-- ban 生效时：删除所有指向该 auth 的 session 绑定，迫使后续 rebind  
+- 同一 auth 再次失败：取 **更晚的** `banned_until`（不缩短已有更长 ban）
+- 成功：
+  - `success++`，累加 `Detail.TotalTokens`（或 input+output）
+  - 默认 `ban_on_success_clear_rps=false`，避免并发成功结果提前解除 RPS 冷却
+  - 仅显式设为 `true` 且当前 ban reason 是 `rps` 时才立即解禁
+  - **不会**因一次成功清除 `quota` / `auth_dead`
+- ban 生效时：删除所有指向该 auth 的 session 绑定，迫使后续 rebind
 
 > 插件 soft-ban 与宿主 `SuspendClient` / cooldown **并行**。宿主仍可能在更短窗口后把号放回 Candidates；插件会继续挡到自己的 `banned_until`。
 
@@ -223,11 +218,12 @@ TTL：`session_ttl_seconds`（默认 3600）。访问命中可刷新 TTL。
 ```yaml
 routing:
   strategy: round-robin          # 插件 Handled=false 时的兜底；也避免其它路径 fill-first
-  session-affinity: true         # 双保险；插件自己也 sticky
+  session-affinity: false        # 通用宿主保持无粘性；Grok 粘性由插件单独控制
   session-affinity-ttl: "1h"
 
-request-retry: 3
-max-retry-credentials: 8         # 禁止 0（全池扫描会把面板失败打爆）
+request-retry: 0                 # 避免完成一轮换号后再次进入外层重试
+max-retry-credentials: 4         # 单请求最多尝试 4 个不同账号
+max-retry-interval: 3
 disable-cooling: false
 ```
 
@@ -248,27 +244,26 @@ plugins:
       enabled: true
       priority: 10
 
-      # 作用 provider；空数组或省略 = 全部
-      providers:
-        - xai
+      # 作用范围固定为 provider=xai；其它 provider 永远旁路
 
       # spread | sticky_only | fill_first_legacy
       strategy: spread
 
+      session_sticky: false
       session_ttl_seconds: 3600
       session_key_include_model: true
 
-      ban_quota_seconds: 28800
+      ban_quota_seconds: 86400
       ban_rps_seconds: 300
       ban_auth_dead_seconds: 86400
       ban_other_seconds: 0
-      ban_on_success_clear_rps: true
+      ban_on_success_clear_rps: false
 
-      prefer_never_used: true
+      prefer_never_used: false
       skip_non_ready: true
-      recent_fail_avoid_seconds: 45
+      recent_fail_avoid_seconds: 300
 
-      persist_state: false
+      persist_state: true
       # 相对进程工作目录或绝对路径
       state_path: "plugins/xai-smart-router/state.json"
 
@@ -279,24 +274,24 @@ plugins:
 
 | 字段 | 类型 | 默认 | 含义 |
 |------|------|------|------|
-| `providers` | string[] | `["xai"]` | 生效的 provider；`[]` 表示全部 |
 | `strategy` | enum | `spread` | 选号策略 |
+| `session_sticky` | bool | `false` | 是否让同会话粘同一账号；免费池默认关闭 |
 | `session_ttl_seconds` | int | `3600` | session→auth 绑定 TTL |
 | `session_key_include_model` | bool | `true` | 绑定是否按 model 隔离 |
-| `ban_quota_seconds` | int | `28800` | free-usage 冷却 |
+| `ban_quota_seconds` | int | `86400` | free-usage 账号级冷却；小于 86400 会自动提升 |
 | `ban_rps_seconds` | int | `300` | RPS 429 冷却 |
 | `ban_auth_dead_seconds` | int | `86400` | 401/403 冷却 |
 | `ban_other_seconds` | int | `0` | 其它失败冷却，0=不 ban |
-| `ban_on_success_clear_rps` | bool | `true` | 成功是否解除 rps ban |
-| `prefer_never_used` | bool | `true` | 优先使用从未打过的号 |
+| `ban_on_success_clear_rps` | bool | `false` | 成功是否解除 rps ban；并发场景建议保持关闭 |
+| `prefer_never_used` | bool | `false` | 是否优先探索从未使用的账号 |
 | `skip_non_ready` | bool | `true` | 跳过宿主非 ready 状态 |
-| `recent_fail_avoid_seconds` | int | `45` | 刚失败的号短暂避开 |
-| `persist_state` | bool | `false` | 是否落盘 |
+| `recent_fail_avoid_seconds` | int | `300` | 刚失败的号短暂避开 |
+| `persist_state` | bool | `true` | 是否落盘；生产默认开启 |
 | `state_path` | string | 见上 | 状态文件路径 |
 | `log_picks` | bool | `false` | 每次 pick 打 info 级日志（经 host.log，若可用则 stdout） |
 
-热更新：宿主调用 `plugin.reconfigure` 时重新解析 YAML；**session 映射与 ban 表默认保留**（只更新配置项）。  
-`persist_state=true` 时磁盘状态 **每个进程只加载一次**，避免 reconfigure 用旧文件覆盖内存。落盘有 **≥10s** 节流；shutdown 会强制 flush。  
+热更新：宿主调用 `plugin.reconfigure` 时重新解析 YAML；**session 映射与 ban 表默认保留**（只更新配置项）。
+`persist_state=true` 时磁盘状态 **每个进程只加载一次**，避免 reconfigure 用旧文件覆盖内存。落盘使用 2 秒合并窗口，并保证窗口内最后一次变更会延迟写入；shutdown 会强制 flush。
 若需要清空状态，重启插件进程或删除 state 文件。
 
 ---
@@ -317,14 +312,14 @@ CGO_ENABLED=1 go build -buildmode=c-shared -o ../bin/xai-smart-router.so .
 # 打商店/手动安装包（文件名需符合 CPA 约定）
 mkdir -p dist
 cp ../bin/xai-smart-router.so dist/xai-smart-router.so
-cd dist && zip xai-smart-router_0.1.0_linux_amd64.zip xai-smart-router.so
+cd dist && zip xai-smart-router_0.2.0_linux_amd64.zip xai-smart-router.so
 # 可选：sha256sum 生成 checksums.txt 上传到同一次 Release
 ```
 
 安装路径约定：
 
 ```text
-plugins/linux/amd64/xai-smart-router-v0.1.0.so
+plugins/linux/amd64/xai-smart-router-v0.2.0.so
 ```
 
 开发时若对照 CLIProxyAPI 源码编译，可在 `go.mod` 使用：
@@ -339,11 +334,11 @@ replace github.com/router-for-me/CLIProxyAPI/v7 => /path/to/CLIProxyAPI
 
 ## 6. 部署清单（Dokploy / 官方镜像）
 
-1. 商店安装或放入 `plugins/linux/amd64/xai-smart-router-v0.1.0.so`  
-2. 写入 `plugins.configs.xai-smart-router`（见「安装方式」）  
-3. 关闭其它 Scheduler 插件  
-4. 调整宿主 `routing` / `max-retry-credentials`  
-5. 重启后观察：  
+1. 商店安装或放入 `plugins/linux/amd64/xai-smart-router-v0.2.0.so`
+2. 写入 `plugins.configs.xai-smart-router`（见「安装方式」）
+3. 关闭其它可能同时接管 xAI 调度的 Scheduler 插件
+4. 保持宿主全局 `routing` / retry 配置不变，让插件仅接管 xAI 请求
+5. 重启后观察：
    - `used auth` 数量是否上升  
    - 同一 auth 是否不再被 free-usage 连环打穿  
    - 面板成功率是否改善（幅度受剩余额度限制）
@@ -354,10 +349,11 @@ replace github.com/router-for-me/CLIProxyAPI/v7 => /path/to/CLIProxyAPI
 
 | 场景 | 期望 |
 |------|------|
-| 10 个不同 `X-Session-ID` 并发 | 绑定到多个不同 auth（`prefer_never_used` 时优先冷号） |
-| 同 session 连续请求 | 同一 auth（可用时） |
+| 10 个不同 `X-Session-ID` 并发 | 分散到多个不同 auth（`prefer_never_used` 时优先冷号） |
+| 默认同 session 连续请求 | 在 ready xAI 账号间继续分散 |
+| `session_sticky=true` 的同 session 连续请求 | 同一 auth（可用时） |
 | 模拟 free-usage body | 该 auth 在 `ban_quota_seconds` 内不再被 pick |
-| 模拟 RPS 429 | 短 ban；成功或到期后可恢复 |
+| 模拟 RPS 429 | 短 ban；默认到期恢复，只有显式开启 `ban_on_success_clear_rps` 才允许成功提前解除 |
 | 模拟 401/403 | 长 ban |
 | ready 全被 ban | `Handled=false`，宿主兜底，不崩 |
 
@@ -394,7 +390,7 @@ cpa-plugin-xai-smart-router/
 | 阶段 | 内容 | 状态 |
 |------|------|------|
 | Phase 1 MVP | Scheduler/Usage 核心 + 单测 | **完成** |
-| Phase 2 | linux/amd64 构建 + GitHub 发布 | **进行中** |
+| Phase 2 | linux/amd64 构建 + GitHub 发布 | **0.2.0 待发布** |
 | Phase 3 | Management API 看板 / 手动 unban | 可选 |
 | Phase 4 | token 预算 least-used 增强 | 可选 |
 

@@ -4,9 +4,9 @@
     {
       "id": "xai-smart-router",
       "name": "xAI Smart Router",
-      "description": "Grok/xAI 调度插件：会话 sticky + 跨会话 spread + 分级 soft-ban（quota/RPS/死号），缓解 fill-first 挤号与 429 风暴",
+      "description": "仅作用于 Grok/xAI：按请求分散账号，额度耗尽账号级冻结 24 小时，RPS 短冷却并持久化状态",
       "author": "ZC-eto",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "repository": "https://github.com/ZC-eto/cpa-plugin-xai-smart-router",
       "homepage": "https://github.com/ZC-eto/cpa-plugin-xai-smart-router",
       "license": "MIT",
